@@ -1,7 +1,7 @@
 """
 Startup Manager - Comprehensive Windows Startup Items GUI
 Covers: Registry Run keys, Startup folders, Winlogon, Services, Scheduled Tasks
-Requires: Python 3.6+, Windows OS
+Requires: Windows
 """
 
 import tkinter as tk
@@ -13,7 +13,7 @@ import ctypes
 import subprocess
 from pathlib import Path
 
-# ── Registry Run paths ─────────────────────────────────────────────────────────
+
 REGISTRY_RUN_PATHS = [
     (winreg.HKEY_CURRENT_USER,  r"Software\Microsoft\Windows\CurrentVersion\Run",                    "HKCU\\Run"),
     (winreg.HKEY_CURRENT_USER,  r"Software\Microsoft\Windows\CurrentVersion\RunOnce",                "HKCU\\RunOnce"),
@@ -25,44 +25,40 @@ REGISTRY_RUN_PATHS = [
     (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows NT\CurrentVersion\Windows",             "HKLM\\NT\\Windows"),
 ]
 
-# ── Winlogon paths ─────────────────────────────────────────────────────────────
 WINLOGON_PATHS = [
     (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon", "HKLM\\Winlogon"),
     (winreg.HKEY_CURRENT_USER,  r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon", "HKCU\\Winlogon"),
 ]
 WINLOGON_VALUES = {"Shell", "Userinit", "AppInit_DLLs", "GinaDLL", "Taskman"}
 
-# ── Startup folders ────────────────────────────────────────────────────────────
+
 STARTUP_FOLDERS = {
     "User Startup":      Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup",
     "All Users Startup": Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup",
 }
 
-# ── UI colours ─────────────────────────────────────────────────────────────────
-DARK_BG    = "#f4f6f8"
-PANEL_BG   = "#ffffff"
-BORDER     = "#dde3ea"
-ACCENT     = "#2563eb"
-ACCENT_HOV = "#1f4fc4"
-DANGER     = "#d12f28"
-DANGER_HOV = "#a82b24"
-TEXT_PRI   = "#111827"
-TEXT_SEC   = "#566270"
-ROW_ALT    = "#f8fafc"
-SEL_BG     = "#dbeafe"
+
+DARK_BG    = "#0f1117"
+PANEL_BG   = "#171c26"
+BORDER     = "#2a3140"
+ACCENT     = "#3b82f6"
+ACCENT_HOV = "#2563eb"
+DANGER     = "#ef4444"
+DANGER_HOV = "#dc2626"
+TEXT_PRI   = "#e8ecf1"
+TEXT_SEC   = "#8b96a8"
+ROW_ALT    = "#1c2030"
+SEL_BG     = "#1e3a5f"
 
 CAT_COLORS = {
-    "Registry":       ("#eef2ff", "#f4f8ff", "#334e8a"),
-    "Winlogon":       ("#f5e8ff", "#f8f2ff", "#6b4f97"),
-    "File":           ("#e8f7f0", "#f3fbf7", "#256d53"),
-    "Service":        ("#fff7e5", "#fff9ee", "#8b6a2e"),
-    "Scheduled Task": ("#fff0f0", "#fff4f4", "#a4393a"),
+    "Registry":       ("#1a2240", "#1e2848", "#7b9ef0"),
+    "Winlogon":       ("#281a40", "#2e1f4a", "#b07de8"),
+    "File":           ("#162b22", "#1a3028", "#4dba87"),
+    "Service":        ("#2a2010", "#302614", "#d4a843"),
+    "Scheduled Task": ("#2a1515", "#301a1a", "#e07070"),
 }
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  DATA COLLECTION
-# ══════════════════════════════════════════════════════════════════════════════
 
 def is_admin():
     try:
@@ -230,9 +226,7 @@ def collect_all():
     return results
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  DELETION / DISABLE
-# ══════════════════════════════════════════════════════════════════════════════
+
 
 def delete_entry(entry):
     cat = entry["category"]
@@ -286,9 +280,8 @@ def delete_entry(entry):
     return False, "Unknown entry type."
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  GUI
-# ══════════════════════════════════════════════════════════════════════════════
+
+
 
 class StartupManagerApp(tk.Tk):
     def __init__(self):
@@ -305,15 +298,190 @@ class StartupManagerApp(tk.Tk):
         self._search_var = tk.StringVar()
 
         self._build_ui()
+        self._create_context_menu()
         self._search_var.trace_add("write", lambda *_: self._apply_filter())
         self.after(120, self._load)
 
-    # ── build ──────────────────────────────────────────────────────────────────
+
+    def _create_context_menu(self):
+        self._context_menu = tk.Menu(self, tearoff=0, bg=PANEL_BG, fg=TEXT_PRI,
+                                     activebackground=ACCENT, activeforeground="white",
+                                     relief="flat", bd=1)
+
+        self._context_menu.add_command(label="Open", 
+                                       command=self._open_item)
+        self._context_menu.add_command(label="Open File Location", 
+                                       command=self._open_file_location)
+        self._context_menu.add_command(label="Delete / Disable", 
+                                       command=self._delete_selected_from_menu)
+        self._context_menu.add_separator()
+        self._context_menu.add_command(label="Copy Path / Command", 
+                                       command=self._copy_to_clipboard)
+        self._context_menu.add_command(label="Run as Administrator", 
+                                       command=self._run_as_admin)
+
+
+        self._tree.bind("<Button-3>", self._show_context_menu)
+
+    def _show_context_menu(self, event):
+        iid = self._tree.identify_row(event.y)
+        if not iid:
+            return
+
+        self._tree.selection_set(iid)
+        self._current_right_click_iid = iid
+        entry = self._filtered[int(iid)]
+
+        menu = self._context_menu
+        has_path = bool(entry.get("command") or entry.get("path"))
+
+        for i in range(menu.index("end") + 1):
+            try:
+                label = menu.entrycget(i, "label")
+                if label == "Open":
+                    state = "normal" if has_path else "disabled"
+                    menu.entryconfig(i, state=state)
+                elif label == "Run as Administrator":
+                    menu.entryconfig(i, state="normal" if has_path else "disabled")
+            except:
+                pass
+
+        self._context_menu.post(event.x_root, event.y_root)
+
+
+
+    def _open_item(self):
+        """Directly open / run the item"""
+        if not hasattr(self, '_current_right_click_iid'):
+            return
+        entry = self._filtered[int(self._current_right_click_iid)]
+        
+        path = entry.get("path") or entry.get("command")
+        if not path:
+            return
+
+        try:
+            if entry["category"] == "File":
+                os.startfile(str(path))
+            else:
+                subprocess.Popen(str(path), shell=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        except Exception as e:
+            messagebox.showerror("Error", f"Could not open:\n{str(e)}")
+
+    def _open_file_location(self):
+        """Improved Smart Location Opener with direct Registry navigation"""
+        if not hasattr(self, '_current_right_click_iid'):
+            return
+        entry = self._filtered[int(self._current_right_click_iid)]
+
+        if entry["category"] in ("Registry", "Winlogon"):
+            if entry.get("hive") and entry.get("subkey"):
+                try:
+
+                    hive_name = {
+                        winreg.HKEY_CURRENT_USER: "HKEY_CURRENT_USER",
+                        winreg.HKEY_LOCAL_MACHINE: "HKEY_LOCAL_MACHINE",
+                        winreg.HKEY_CLASSES_ROOT: "HKEY_CLASSES_ROOT",
+                        winreg.HKEY_USERS: "HKEY_USERS"
+                    }.get(entry["hive"], "HKEY_CURRENT_USER")
+
+                    full_path = f"{hive_name}\\{entry['subkey']}"
+
+
+                    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                       r"Software\Microsoft\Windows\CurrentVersion\Applets\Regedit",
+                                       0, winreg.KEY_SET_VALUE)
+                    winreg.SetValueEx(key, "LastKey", 0, winreg.REG_SZ, full_path)
+                    winreg.CloseKey(key)
+
+
+                    subprocess.Popen('regedit', creationflags=subprocess.CREATE_NO_WINDOW)
+                    return
+
+                except Exception as e:
+                    print("Regedit navigation failed:", e)
+                    subprocess.Popen('regedit', creationflags=subprocess.CREATE_NO_WINDOW)
+                    return
+
+
+        raw = entry.get("path") or entry.get("command") or ""
+        if not raw:
+            messagebox.showinfo("Info", "No path available.")
+            return
+
+        raw = str(raw).strip()
+
+
+        candidates = []
+        cleaned = raw.strip('"\'')
+        
+        if os.path.isfile(cleaned):
+            candidates.append(cleaned)
+        if os.path.isfile(raw):
+            candidates.append(raw)
+
+        first = cleaned.split()[0] if cleaned else ""
+        if os.path.isfile(first):
+            candidates.append(first)
+
+
+        expanded = os.path.expandvars(cleaned)
+        if os.path.isfile(expanded):
+            candidates.append(expanded)
+
+
+        for path in candidates:
+            try:
+                if os.path.isfile(path):
+                    subprocess.run(['explorer', '/select,', path],
+                                   creationflags=subprocess.CREATE_NO_WINDOW)
+                    return
+            except:
+                continue
+
+        messagebox.showinfo("Info", 
+            "Could not open file location.\n\n"
+            "This might be a system service, rundll32 entry, or internal component.")
+    def _delete_selected_from_menu(self):
+        if hasattr(self, '_current_right_click_iid'):
+            iid = self._current_right_click_iid
+            if iid in self._vars:
+                self._vars[iid].set(True)
+            self._delete_selected()
+
+    def _copy_to_clipboard(self):
+        if not hasattr(self, '_current_right_click_iid'):
+            return
+        entry = self._filtered[int(self._current_right_click_iid)]
+        text = entry.get("command") or entry.get("path") or entry.get("name", "")
+        if text:
+            self.clipboard_clear()
+            self.clipboard_append(str(text))
+            messagebox.showinfo("Copied", "Copied to clipboard.")
+
+    def _run_as_admin(self):
+        """Run the item as Administrator"""
+        if not hasattr(self, '_current_right_click_iid'):
+            return
+        entry = self._filtered[int(self._current_right_click_iid)]
+        
+        cmd = entry.get("command") or entry.get("path")
+        if not cmd:
+            return
+
+        try:
+
+            ps_command = f'Start-Process "{cmd}" -Verb RunAs'
+            subprocess.run(['powershell', '-Command', ps_command], 
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to run as Administrator:\n{str(e)}")
 
     def _build_ui(self):
         self._style_widgets()
 
-        # header
+
+
         hdr = tk.Frame(self, bg=PANEL_BG, pady=16)
         hdr.pack(fill="x", padx=18, pady=(18, 8))
         tk.Label(hdr, text="Startup Manager", font=("Segoe UI", 18, "bold"),
@@ -328,7 +496,7 @@ class StartupManagerApp(tk.Tk):
             relief="flat", padx=14, pady=7, cursor="hand2")
         self._refresh_btn.pack(side="right")
 
-        # category pills
+
         pill_frame = tk.Frame(self, bg=DARK_BG, pady=6)
         pill_frame.pack(fill="x", padx=18)
         self._pill_btns = {}
@@ -343,7 +511,7 @@ class StartupManagerApp(tk.Tk):
             self._pill_btns[cat] = btn
         self._refresh_pills()
 
-        # toolbar
+
         bar = tk.Frame(self, bg=DARK_BG, pady=8)
         bar.pack(fill="x", padx=18)
         self._se = tk.Entry(bar, textvariable=self._search_var,
@@ -365,7 +533,6 @@ class StartupManagerApp(tk.Tk):
                   font=("Segoe UI", 9), bg=BORDER, fg=TEXT_PRI,
                   relief="flat", padx=10, pady=6, cursor="hand2").pack(side="right")
 
-        # treeview
         tvf = tk.Frame(self, bg=DARK_BG)
         tvf.pack(fill="both", expand=True, padx=18, pady=(6, 0))
         cols = ("check", "category", "name", "source", "command")
@@ -391,7 +558,7 @@ class StartupManagerApp(tk.Tk):
         tvf.columnconfigure(0, weight=1)
         self._tree.bind("<Button-1>", self._on_click)
 
-        # bottom bar
+
         bot = tk.Frame(self, bg=PANEL_BG, pady=12)
         bot.pack(fill="x", padx=18, pady=(8, 18))
         self._status = tk.Label(bot, text="Loading…", font=("Segoe UI", 10),
@@ -403,6 +570,12 @@ class StartupManagerApp(tk.Tk):
         for cat, (bg0, bg1, fg) in CAT_COLORS.items():
             tk.Label(legend, text=f" {cat} ", font=("Segoe UI", 8),
                      bg=bg0, fg=fg, padx=6, pady=2).pack(side="left", padx=4)
+                # Made By Exothermic
+        made_by = tk.Label(bot, text="Made By Exothermic", 
+                          font=("Segoe UI", 8), 
+                          bg=PANEL_BG, 
+                          fg="#5a6378") 
+        made_by.pack(side="right", padx=18)
 
         self._del_btn = tk.Button(
             bot, text="Delete / Disable Selected",
@@ -429,13 +602,14 @@ class StartupManagerApp(tk.Tk):
               foreground=[("selected", TEXT_PRI)])
         s.configure("TEntry",
                     fieldbackground=PANEL_BG, background=PANEL_BG,
-                    foreground=TEXT_PRI, bordercolor=BORDER)
+                    foreground=TEXT_PRI, bordercolor=BORDER,
+                    selectbackground=SEL_BG, selectforeground=TEXT_PRI)
         for o in ("Vertical", "Horizontal"):
             s.configure(f"{o}.TScrollbar",
                         background=BORDER, troughcolor=DARK_BG,
                         arrowcolor=TEXT_SEC, borderwidth=0)
 
-    # ── data ───────────────────────────────────────────────────────────────────
+
 
     def _load(self):
         self._status.config(text="Scanning… services & tasks may take a moment")
@@ -483,8 +657,6 @@ class StartupManagerApp(tk.Tk):
             text=f"{len(self._filtered)} shown / {len(self._entries)} total")
         self._update_status()
 
-    # ── pills ──────────────────────────────────────────────────────────────────
-
     def _set_cat(self, cat):
         self._filter_cat.set(cat)
         self._apply_filter()
@@ -500,7 +672,6 @@ class StartupManagerApp(tk.Tk):
                        bg=ACCENT if cat == active else BORDER,
                        fg="white"  if cat == active else TEXT_SEC)
 
-    # ── interaction ────────────────────────────────────────────────────────────
 
     def _on_click(self, event):
         region = self._tree.identify_region(event.x, event.y)
@@ -541,7 +712,7 @@ class StartupManagerApp(tk.Tk):
             text=f"{len(self._filtered)} entries  •  {sel} selected")
         self._del_btn.config(state="normal" if sel else "disabled")
 
-    # ── deletion ───────────────────────────────────────────────────────────────
+
 
     def _delete_selected(self):
         iids = [iid for iid in self._tree.get_children()
@@ -584,7 +755,6 @@ class StartupManagerApp(tk.Tk):
                 "A reboot may be needed for service changes to take effect.")
         self._load()
 
-    # ── placeholder ────────────────────────────────────────────────────────────
 
     def _clr_ph(self, _):
         if self._se.get() == "Search…":
@@ -597,7 +767,7 @@ class StartupManagerApp(tk.Tk):
             self._se.config(fg=TEXT_SEC)
 
 
-# ══════════════════════════════════════════════════════════════════════════════
+
 
 def main():
     if sys.platform != "win32":

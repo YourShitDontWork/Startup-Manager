@@ -1,7 +1,7 @@
 """
 Startup Manager - Comprehensive Windows Startup Items GUI
 Covers: Registry Run keys, Startup folders, Winlogon, Services, Scheduled Tasks
-Requires: Windows
+Requires: Python 3.6+, Windows OS
 """
 
 import tkinter as tk
@@ -11,6 +11,9 @@ import os
 import sys
 import ctypes
 import subprocess
+import threading
+import shlex
+import re
 from pathlib import Path
 
 
@@ -30,12 +33,22 @@ WINLOGON_PATHS = [
     (winreg.HKEY_CURRENT_USER,  r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon", "HKCU\\Winlogon"),
 ]
 WINLOGON_VALUES = {"Shell", "Userinit", "AppInit_DLLs", "GinaDLL", "Taskman"}
+NT_WINDOWS_AUTORUN_VALUES = {"load", "run"}
 
 
 STARTUP_FOLDERS = {
     "User Startup":      Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup",
     "All Users Startup": Path(os.environ.get("PROGRAMDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup",
 }
+
+PROTECTED_LOCATION_ROOTS = tuple(
+    os.path.normcase(os.path.normpath(path))
+    for path in (
+        os.environ.get("WINDIR", r"C:\Windows"),
+        os.environ.get("PROGRAMDATA", r"C:\ProgramData"),
+    )
+    if path
+)
 
 
 DARK_BG    = "#0f1117"
@@ -68,11 +81,89 @@ def is_admin():
 
 
 def _blank_entry(**kwargs):
-    base = {"source": "", "name": "", "command": "", "category": "",
+    base = {"source": "", "name": "", "command": "", "display_command": "", "display_category": "", "category": "",
             "hive": None, "subkey": None, "reg_name": None,
             "path": None, "svc_name": None, "task_path": None}
     base.update(kwargs)
     return base
+
+
+def _stringify_command(value):
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return " | ".join(str(part) for part in value if part)
+    return str(value)
+
+
+def _extract_launch_path(command):
+    raw = _stringify_command(command).strip()
+    if not raw:
+        return ""
+
+    expanded = os.path.expandvars(raw)
+    try:
+        parts = shlex.split(expanded, posix=False)
+    except ValueError:
+        parts = [expanded]
+
+    candidates = []
+    launcher_names = {"explorer.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "rundll32.exe"}
+    if parts:
+        candidates.append(parts[0].strip("\"'"))
+        if len(parts) > 1:
+            candidates.append(parts[1].strip("\"'"))
+    candidates.append(expanded.strip("\"'"))
+
+    path_match = re.search(
+        r'([A-Za-z]:\\[^"<>|?*\r\n]+?\.(?:exe|com|bat|cmd|ps1|vbs|js|msc|scr|lnk|dll))',
+        expanded,
+        flags=re.IGNORECASE)
+    if path_match:
+        candidates.append(path_match.group(1))
+
+    env_match = re.search(
+        r'(%[^%]+%\\[^"<>|?*\r\n]+?\.(?:exe|com|bat|cmd|ps1|vbs|js|msc|scr|lnk|dll))',
+        raw,
+        flags=re.IGNORECASE)
+    if env_match:
+        candidates.append(os.path.expandvars(env_match.group(1)))
+
+    for candidate in candidates:
+        candidate = candidate.strip()
+        if not candidate:
+            continue
+        lowered_name = os.path.basename(candidate).lower()
+        if lowered_name in launcher_names:
+            continue
+        if os.path.isfile(candidate):
+            return os.path.normpath(candidate)
+        if re.match(r'^[A-Za-z]:\\', candidate):
+            return os.path.normpath(candidate)
+
+    return ""
+
+
+def _classify_display_category(category, command):
+    if category in ("Registry", "Scheduled Task"):
+        if _extract_launch_path(command):
+            return "File"
+    return category
+
+
+def _path_requires_elevation_notice(path):
+    try:
+        normalized = os.path.normcase(os.path.normpath(str(path)))
+    except Exception:
+        return False
+
+    for root in PROTECTED_LOCATION_ROOTS:
+        try:
+            if os.path.commonpath([normalized, root]) == root:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def _reg_entries(hive, subkey, label, category="Registry", value_filter=None):
@@ -85,12 +176,27 @@ def _reg_entries(hive, subkey, label, category="Registry", value_filter=None):
         i = 0
         while True:
             try:
-                name, value, _ = winreg.EnumValue(key, i)
+                name, value, value_type = winreg.EnumValue(key, i)
                 if value_filter and name not in value_filter:
                     i += 1
                     continue
+                if (
+                    category == "Registry"
+                    and subkey == r"Software\Microsoft\Windows NT\CurrentVersion\Windows"
+                    and name.lower() not in NT_WINDOWS_AUTORUN_VALUES
+                ):
+                    i += 1
+                    continue
+                if value_type not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ, winreg.REG_MULTI_SZ):
+                    i += 1
+                    continue
+                display_command = _stringify_command(value)
+                if not display_command.strip():
+                    i += 1
+                    continue
                 entries.append(_blank_entry(
-                    source=label, name=name, command=value,
+                    source=label, name=name, command=value, display_command=display_command,
+                    display_category=_classify_display_category(category, value),
                     category=category, hive=hive, subkey=subkey, reg_name=name))
                 i += 1
             except OSError:
@@ -160,10 +266,23 @@ def collect_service_entries():
                     image_path, _ = winreg.QueryValueEx(svc_key, "ImagePath")
                 except OSError:
                     image_path = ""
+                display_command = _stringify_command(image_path)
+                if not display_command:
+                    try:
+                        params_key = winreg.OpenKey(svc_key, r"Parameters", 0, winreg.KEY_READ)
+                        try:
+                            service_dll, _ = winreg.QueryValueEx(params_key, "ServiceDll")
+                            display_command = f"ServiceDll: {_stringify_command(service_dll)}"
+                        finally:
+                            winreg.CloseKey(params_key)
+                    except OSError:
+                        pass
                 entries.append(_blank_entry(
                     source=f"Services ({start_labels[start_val]})",
                     name=display_name or svc_name,
                     command=image_path,
+                    display_command=display_command or "(No executable path exposed by service)",
+                    display_category="Service",
                     category="Service",
                     hive=winreg.HKEY_LOCAL_MACHINE,
                     subkey=f"{svc_key_path}\\{svc_name}",
@@ -209,6 +328,8 @@ def collect_task_entries():
                 source=source,
                 name=task_name.lstrip("\\"),
                 command=task_to_run,
+                display_command=task_to_run or "(Task action hidden or unavailable)",
+                display_category=_classify_display_category("Scheduled Task", task_to_run),
                 category="Scheduled Task",
                 task_path=task_name))
     except Exception:
@@ -238,7 +359,7 @@ def delete_entry(entry):
             winreg.CloseKey(key)
             return True, None
         except PermissionError:
-            return False, "Permission denied — run as Administrator."
+            return False, "Permission denied - run as Administrator."
         except Exception as e:
             return False, str(e)
 
@@ -247,7 +368,7 @@ def delete_entry(entry):
             os.remove(entry["path"])
             return True, None
         except PermissionError:
-            return False, "Permission denied — run as Administrator."
+            return False, "Permission denied - run as Administrator."
         except Exception as e:
             return False, str(e)
 
@@ -259,7 +380,7 @@ def delete_entry(entry):
             winreg.CloseKey(key)
             return True, None
         except PermissionError:
-            return False, "Permission denied — run as Administrator."
+            return False, "Permission denied - run as Administrator."
         except Exception as e:
             return False, str(e)
 
@@ -271,9 +392,10 @@ def delete_entry(entry):
                 creationflags=subprocess.CREATE_NO_WINDOW)
             if result.returncode == 0:
                 return True, None
-            return False, result.stderr.strip() or "schtasks delete failed."
+            err = result.stderr.strip() or result.stdout.strip() or "schtasks delete failed."
+            return False, err
         except PermissionError:
-            return False, "Permission denied — run as Administrator."
+            return False, "Permission denied - run as Administrator."
         except Exception as e:
             return False, str(e)
 
@@ -286,7 +408,7 @@ def delete_entry(entry):
 class StartupManagerApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("Startup Manager — Extended")
+        self.title("Startup Manager - Extended")
         self.geometry("1200x740")
         self.minsize(920, 520)
         self.configure(bg=DARK_BG)
@@ -300,8 +422,37 @@ class StartupManagerApp(tk.Tk):
         self._build_ui()
         self._create_context_menu()
         self._search_var.trace_add("write", lambda *_: self._apply_filter())
-        self.after(120, self._load)
+        self._loading = False
+        self.after(120, self._start_load_async)
 
+    def _start_load_async(self):
+        if self._loading:
+            return
+        self._set_loading_state(True)
+        threading.Thread(target=self._collect_async, daemon=True).start()
+
+    def _collect_async(self):
+        entries = collect_all()
+        self.after(0, lambda: self._on_load_complete(entries))
+
+    def _on_load_complete(self, entries):
+        self._entries = entries
+        self._vars = {}
+        self._apply_filter()
+        self._set_loading_state(False)
+        admin = is_admin()
+        self._admin_lbl.config(
+            text=" [Administrator]" if admin
+            else " [Standard User - HKLM / Service changes need elevation]",
+            fg="#55cc88" if admin else DANGER)
+
+    def _set_loading_state(self, loading):
+        self._loading = loading
+        self._refresh_btn.config(state="disabled" if loading else "normal")
+        if loading:
+            self._status.config(text="Scanning... services & tasks may take a moment")
+        else:
+            self._update_status()
 
     def _create_context_menu(self):
         self._context_menu = tk.Menu(self, tearoff=0, bg=PANEL_BG, fg=TEXT_PRI,
@@ -364,45 +515,94 @@ class StartupManagerApp(tk.Tk):
             if entry["category"] == "File":
                 os.startfile(str(path))
             else:
-                subprocess.Popen(str(path), shell=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                raw = str(path).strip()
+                try:
+                    parts = shlex.split(raw, posix=False)
+                except ValueError:
+                    parts = [raw]
+
+                target = parts[0] if parts else raw
+                params = " ".join(parts[1:]) if len(parts) > 1 else None
+
+                if not self._launch_shell_execute("open", target, params):
+                    subprocess.Popen(raw, shell=True, creationflags=subprocess.CREATE_NO_WINDOW)
         except Exception as e:
             messagebox.showerror("Error", f"Could not open:\n{str(e)}")
 
+    def _launch_shell_execute(self, verb, target, params=None):
+        try:
+            result = ctypes.windll.shell32.ShellExecuteW(None, verb, target, params, None, 1)
+            return int(result) > 32
+        except Exception:
+            return False
+
+    def _launch_regedit(self, entry):
+        hive_name = {
+            winreg.HKEY_CURRENT_USER: "HKEY_CURRENT_USER",
+            winreg.HKEY_LOCAL_MACHINE: "HKEY_LOCAL_MACHINE",
+            winreg.HKEY_CLASSES_ROOT: "HKEY_CLASSES_ROOT",
+            winreg.HKEY_USERS: "HKEY_USERS"
+        }.get(entry["hive"], "HKEY_CURRENT_USER")
+
+        full_path = hive_name + "\\" + entry["subkey"]
+
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Applets\Regedit",
+            0,
+            winreg.KEY_SET_VALUE)
+        winreg.SetValueEx(key, "LastKey", 0, winreg.REG_SZ, full_path)
+        winreg.CloseKey(key)
+
+        return self._launch_shell_execute("runas", "regedit.exe")
+
+    def _open_explorer_select(self, path):
+        path = os.path.normpath(str(path))
+        try:
+            if os.path.isdir(path):
+                os.startfile(path)
+                return True
+
+            args = f'/select,"{path}"'
+            if self._launch_shell_execute("open", "explorer.exe", args):
+                return True
+
+            subprocess.Popen(
+                ['explorer.exe', '/select,', path],
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            return True
+        except PermissionError:
+            self._show_elevation_required()
+            return False
+        except OSError as e:
+            if getattr(e, "winerror", None) in (5, 740):
+                self._show_elevation_required()
+            return False
+
     def _open_file_location(self):
-        """Improved Smart Location Opener with direct Registry navigation"""
+        """Open the backing registry key or reveal the file in Explorer."""
         if not hasattr(self, '_current_right_click_iid'):
             return
         entry = self._filtered[int(self._current_right_click_iid)]
 
+        resolved_path = _extract_launch_path(entry.get("path") or entry.get("command") or "")
+        if resolved_path:
+            if self._open_explorer_select(resolved_path):
+                return
+
         if entry["category"] in ("Registry", "Winlogon"):
             if entry.get("hive") and entry.get("subkey"):
                 try:
-
-                    hive_name = {
-                        winreg.HKEY_CURRENT_USER: "HKEY_CURRENT_USER",
-                        winreg.HKEY_LOCAL_MACHINE: "HKEY_LOCAL_MACHINE",
-                        winreg.HKEY_CLASSES_ROOT: "HKEY_CLASSES_ROOT",
-                        winreg.HKEY_USERS: "HKEY_USERS"
-                    }.get(entry["hive"], "HKEY_CURRENT_USER")
-
-                    full_path = f"{hive_name}\\{entry['subkey']}"
-
-
-                    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                                       r"Software\Microsoft\Windows\CurrentVersion\Applets\Regedit",
-                                       0, winreg.KEY_SET_VALUE)
-                    winreg.SetValueEx(key, "LastKey", 0, winreg.REG_SZ, full_path)
-                    winreg.CloseKey(key)
-
-
-                    subprocess.Popen('regedit', creationflags=subprocess.CREATE_NO_WINDOW)
+                    if self._launch_regedit(entry):
+                        return
+                    self._show_elevation_required()
                     return
-
-                except Exception as e:
-                    print("Regedit navigation failed:", e)
-                    subprocess.Popen('regedit', creationflags=subprocess.CREATE_NO_WINDOW)
+                except PermissionError:
+                    self._show_elevation_required()
                     return
-
+                except Exception:
+                    self._show_elevation_required()
+                    return
 
         raw = entry.get("path") or entry.get("command") or ""
         if not raw:
@@ -410,11 +610,9 @@ class StartupManagerApp(tk.Tk):
             return
 
         raw = str(raw).strip()
-
-
         candidates = []
-        cleaned = raw.strip('"\'')
-        
+        cleaned = raw.strip("\"'")
+
         if os.path.isfile(cleaned):
             candidates.append(cleaned)
         if os.path.isfile(raw):
@@ -424,22 +622,22 @@ class StartupManagerApp(tk.Tk):
         if os.path.isfile(first):
             candidates.append(first)
 
-
         expanded = os.path.expandvars(cleaned)
         if os.path.isfile(expanded):
             candidates.append(expanded)
 
-
+        seen = set()
         for path in candidates:
-            try:
-                if os.path.isfile(path):
-                    subprocess.run(['explorer', '/select,', path],
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
-                    return
-            except:
+            normalized = os.path.normpath(path)
+            if normalized in seen:
                 continue
+            seen.add(normalized)
 
-        messagebox.showinfo("Info", 
+            if self._open_explorer_select(normalized):
+                return
+
+        messagebox.showinfo(
+            "Info",
             "Could not open file location.\n\n"
             "This might be a system service, rundll32 entry, or internal component.")
     def _delete_selected_from_menu(self):
@@ -469,36 +667,54 @@ class StartupManagerApp(tk.Tk):
         if not cmd:
             return
 
-        try:
+        raw = str(cmd).strip()
+        if not raw:
+            return
 
-            ps_command = f'Start-Process "{cmd}" -Verb RunAs'
-            subprocess.run(['powershell', '-Command', ps_command], 
-                         creationflags=subprocess.CREATE_NO_WINDOW)
-        except Exception as e:
-            messagebox.showerror("Error", f"Failed to run as Administrator:\n{str(e)}")
+        try:
+            parts = shlex.split(raw, posix=False)
+        except ValueError:
+            parts = [raw]
+
+        target = parts[0]
+        params = " ".join(parts[1:]) if len(parts) > 1 else None
+
+        try:
+            result = ctypes.windll.shell32.ShellExecuteW(None, "runas", target, params, None, 1)
+            result_int = int(result)
+            if result_int <= 32 or result_int == 1223:
+                self._show_elevation_required()
+        except Exception:
+            self._show_elevation_required()
+
+    def _show_elevation_required(self):
+        messagebox.showwarning(
+            "Administrator required",
+            "This task requires Administrator privileges.\nPlease run the app as an administrator and try again.",
+            parent=self)
 
     def _build_ui(self):
         self._style_widgets()
 
 
 
-        hdr = tk.Frame(self, bg=PANEL_BG, pady=16)
-        hdr.pack(fill="x", padx=18, pady=(18, 8))
+        hdr = tk.Frame(self, bg=PANEL_BG, padx=12, pady=14)
+        hdr.pack(fill="x", padx=20, pady=(20, 10))
         tk.Label(hdr, text="Startup Manager", font=("Segoe UI", 18, "bold"),
                  bg=PANEL_BG, fg=TEXT_PRI).pack(side="left")
         self._admin_lbl = tk.Label(hdr, text="", font=("Segoe UI", 10),
                                    bg=PANEL_BG, fg=TEXT_SEC)
-        self._admin_lbl.pack(side="left", padx=(12, 0))
+        self._admin_lbl.pack(side="left", padx=(14, 0))
         self._refresh_btn = tk.Button(
             hdr, text="Refresh", command=self._load,
             font=("Segoe UI", 10), bg=ACCENT, fg="white",
             activebackground=ACCENT_HOV, activeforeground="white",
-            relief="flat", padx=14, pady=7, cursor="hand2")
+            relief="flat", padx=16, pady=8, cursor="hand2")
         self._refresh_btn.pack(side="right")
 
 
-        pill_frame = tk.Frame(self, bg=DARK_BG, pady=6)
-        pill_frame.pack(fill="x", padx=18)
+        pill_frame = tk.Frame(self, bg=DARK_BG, padx=12, pady=8)
+        pill_frame.pack(fill="x", padx=20, pady=(0, 8))
         self._pill_btns = {}
         for cat in ["All", "Registry", "Winlogon", "File", "Service", "Scheduled Task"]:
             btn = tk.Button(pill_frame, text=cat,
@@ -512,14 +728,15 @@ class StartupManagerApp(tk.Tk):
         self._refresh_pills()
 
 
-        bar = tk.Frame(self, bg=DARK_BG, pady=8)
-        bar.pack(fill="x", padx=18)
+        bar = tk.Frame(self, bg=DARK_BG, padx=12, pady=10)
+        bar.pack(fill="x", padx=20, pady=(0, 12))
         self._se = tk.Entry(bar, textvariable=self._search_var,
                             font=("Segoe UI", 10), bg=PANEL_BG, fg=TEXT_PRI,
                             insertbackground=TEXT_PRI, relief="flat", bd=0, width=38,
-                            highlightbackground=BORDER, highlightthickness=1)
+                            highlightbackground=BORDER, highlightthickness=1,
+                            highlightcolor=ACCENT)
         self._se.pack(side="left", padx=(0, 20), ipady=8)
-        self._se.insert(0, "Search…")
+        self._se.insert(0, "Search...")
         self._se.bind("<FocusIn>",  self._clr_ph)
         self._se.bind("<FocusOut>", self._set_ph)
 
@@ -533,16 +750,18 @@ class StartupManagerApp(tk.Tk):
                   font=("Segoe UI", 9), bg=BORDER, fg=TEXT_PRI,
                   relief="flat", padx=10, pady=6, cursor="hand2").pack(side="right")
 
-        tvf = tk.Frame(self, bg=DARK_BG)
-        tvf.pack(fill="both", expand=True, padx=18, pady=(6, 0))
+        tvf = tk.Frame(self, bg=PANEL_BG, bd=1, relief="solid",
+                       highlightbackground=BORDER, highlightthickness=1,
+                       padx=10, pady=10)
+        tvf.pack(fill="both", expand=True, padx=20, pady=(8, 0))
         cols = ("check", "category", "name", "source", "command")
         self._tree = ttk.Treeview(tvf, columns=cols, show="headings",
                                   selectmode="browse")
         self._tree.heading("check",    text="",       anchor="center")
-        self._tree.heading("category", text="Type",    anchor="center")
+        self._tree.heading("category", text="Launches", anchor="center")
         self._tree.heading("name",     text="Name",    anchor="w")
-        self._tree.heading("source",   text="Source",  anchor="w")
-        self._tree.heading("command",  text="Command / Path", anchor="w")
+        self._tree.heading("source",   text="Startup Location",  anchor="w")
+        self._tree.heading("command",  text="Launch Target", anchor="w")
         self._tree.column("check",    width=38,  minwidth=38,  stretch=False, anchor="center")
         self._tree.column("category", width=120, minwidth=90,  stretch=False, anchor="center")
         self._tree.column("name",     width=220, minwidth=140, stretch=False, anchor="w")
@@ -559,9 +778,9 @@ class StartupManagerApp(tk.Tk):
         self._tree.bind("<Button-1>", self._on_click)
 
 
-        bot = tk.Frame(self, bg=PANEL_BG, pady=12)
-        bot.pack(fill="x", padx=18, pady=(8, 18))
-        self._status = tk.Label(bot, text="Loading…", font=("Segoe UI", 10),
+        bot = tk.Frame(self, bg=PANEL_BG, padx=12, pady=12)
+        bot.pack(fill="x", padx=20, pady=(10, 20))
+        self._status = tk.Label(bot, text="Loading...", font=("Segoe UI", 10),
                                 bg=PANEL_BG, fg=TEXT_SEC)
         self._status.pack(side="left")
 
@@ -604,6 +823,12 @@ class StartupManagerApp(tk.Tk):
                     fieldbackground=PANEL_BG, background=PANEL_BG,
                     foreground=TEXT_PRI, bordercolor=BORDER,
                     selectbackground=SEL_BG, selectforeground=TEXT_PRI)
+        s.configure("Accent.TButton",
+                    padding=(12, 8), background=ACCENT,
+                    foreground="white", borderwidth=0)
+        s.configure("Action.TButton",
+                    padding=(12, 8), background=BORDER,
+                    foreground=TEXT_PRI, borderwidth=0)
         for o in ("Vertical", "Horizontal"):
             s.configure(f"{o}.TScrollbar",
                         background=BORDER, troughcolor=DARK_BG,
@@ -612,28 +837,17 @@ class StartupManagerApp(tk.Tk):
 
 
     def _load(self):
-        self._status.config(text="Scanning… services & tasks may take a moment")
-        self._refresh_btn.config(state="disabled")
-        self.update_idletasks()
-        self._entries = collect_all()
-        self._vars = {}
-        self._apply_filter()
-        self._refresh_btn.config(state="normal")
-        admin = is_admin()
-        self._admin_lbl.config(
-            text=" [Administrator]" if admin
-            else " [Standard User — HKLM / Service changes need elevation]",
-            fg="#55cc88" if admin else DANGER)
+        self._start_load_async()
 
     def _apply_filter(self):
         q   = self._search_var.get().lower().strip()
-        q   = "" if q in ("", "search…") else q
+        q   = "" if q in ("", "search...") else q
         cat = self._filter_cat.get()
         self._filtered = [
             e for e in self._entries
-            if (cat == "All" or e["category"] == cat)
-            and (not q or any(q in str(e[k] or "").lower()
-                              for k in ("name", "command", "source", "category")))
+            if (cat == "All" or (e.get("display_category") or e["category"]) == cat)
+            and (not q or any(q in str(e.get(k) or "").lower()
+                              for k in ("name", "command", "display_command", "source", "category", "display_category")))
         ]
         self._repopulate()
         self._refresh_pills()
@@ -647,11 +861,13 @@ class StartupManagerApp(tk.Tk):
             iid = str(idx)
             if iid not in self._vars:
                 self._vars[iid] = tk.BooleanVar(value=False)
-            chk = "☑" if self._vars[iid].get() else "☐"
-            cmd = str(e["command"]) if e["command"] is not None else ""
-            tag = f"c_{e['category']}_{idx % 2}"
+            chk = "[x]" if self._vars[iid].get() else "[ ]"
+            cmd = e.get("display_command") or _stringify_command(e.get("command"))
+            shown_category = e.get("display_category") or e["category"]
+            tag_category = shown_category if shown_category in CAT_COLORS else e["category"]
+            tag = f"c_{tag_category}_{idx % 2}"
             self._tree.insert("", "end", iid=iid, tags=(tag,),
-                              values=(chk, e["category"], e["name"],
+                              values=(chk, shown_category, e["name"],
                                       e["source"], cmd))
         self._count_lbl.config(
             text=f"{len(self._filtered)} shown / {len(self._entries)} total")
@@ -665,7 +881,8 @@ class StartupManagerApp(tk.Tk):
         active = self._filter_cat.get()
         counts = {}
         for e in self._entries:
-            counts[e["category"]] = counts.get(e["category"], 0) + 1
+            shown_category = e.get("display_category") or e["category"]
+            counts[shown_category] = counts.get(shown_category, 0) + 1
         for cat, btn in self._pill_btns.items():
             n = len(self._entries) if cat == "All" else counts.get(cat, 0)
             btn.config(text=f"{cat}  {n}",
@@ -687,7 +904,7 @@ class StartupManagerApp(tk.Tk):
             self._vars[iid] = tk.BooleanVar(value=False)
         v = self._vars[iid]
         v.set(not v.get())
-        self._tree.set(iid, "check", "☑" if v.get() else "☐")
+        self._tree.set(iid, "check", "[x]" if v.get() else "[ ]")
         self._update_status()
 
     def _select_all(self):
@@ -695,21 +912,21 @@ class StartupManagerApp(tk.Tk):
             if iid not in self._vars:
                 self._vars[iid] = tk.BooleanVar(value=False)
             self._vars[iid].set(True)
-            self._tree.set(iid, "check", "☑")
+            self._tree.set(iid, "check", "[x]")
         self._update_status()
 
     def _select_none(self):
         for iid in self._tree.get_children():
             if iid in self._vars:
                 self._vars[iid].set(False)
-            self._tree.set(iid, "check", "☐")
+            self._tree.set(iid, "check", "[ ]")
         self._update_status()
 
     def _update_status(self):
         sel = sum(1 for iid in self._tree.get_children()
                   if self._vars.get(iid, tk.BooleanVar()).get())
         self._status.config(
-            text=f"{len(self._filtered)} entries  •  {sel} selected")
+            text=f"{len(self._filtered)} entries  |  {sel} selected")
         self._del_btn.config(state="normal" if sel else "disabled")
 
 
@@ -720,14 +937,36 @@ class StartupManagerApp(tk.Tk):
         if not iids:
             return
         sel = [self._filtered[int(iid)] for iid in iids]
+        service_sel = [e for e in sel if e["category"] == "Service"]
 
         notes = []
-        if any(e["category"] == "Service"        for e in sel):
-            notes.append("• Services will be DISABLED (Start=4), not deleted.")
+        if service_sel:
+            notes.append("- Services will be DISABLED (Start=4), not deleted.")
         if any(e["category"] == "Scheduled Task" for e in sel):
-            notes.append("• Scheduled Tasks will be permanently deleted.")
+            notes.append("- Scheduled Tasks will be permanently deleted.")
         if any(e["category"] == "Winlogon"       for e in sel):
-            notes.append("• Winlogon values control shell/login — be careful.")
+            notes.append("- Winlogon values control shell/login - be careful.")
+
+        if service_sel:
+            service_names = "\n".join(f"  [Service]  {e['name']}" for e in service_sel[:12])
+            if len(service_sel) > 12:
+                service_names += f"\n  ... and {len(service_sel) - 12} more"
+
+            if not messagebox.askyesno(
+                "Dangerous Service Action",
+                "Disabling Windows services can potentially damage Windows, break sign-in, "
+                "disable networking, or make the PC unstable.\n\n"
+                "Do you want to continue?\n\n"
+                f"{service_names}",
+                icon="warning"):
+                return
+
+            if not messagebox.askyesno(
+                "Are You Sure?",
+                "Are you absolutely sure you want to continue disabling the selected service(s)?\n\n"
+                "This can potentially damage your PC.",
+                icon="warning"):
+                return
 
         names = "\n".join(f"  [{e['category']}]  {e['name']}" for e in sel)
         note_str = ("\n\nNote:\n" + "\n".join(notes)) if notes else ""
@@ -737,15 +976,25 @@ class StartupManagerApp(tk.Tk):
             icon="warning"):
             return
 
-        errors, done = [], 0
+        errors, done, needs_admin = [], 0, False
         for e in sel:
             ok, err = delete_entry(e)
             if ok:
                 done += 1
             else:
                 errors.append(f"{e['name']}: {err}")
+                if err and (
+                    "permission denied" in err.lower()
+                    or "access is denied" in err.lower()
+                    or "requested operation requires elevation" in err.lower()
+                    or "requires elevation" in err.lower()
+                    or "elevat" in err.lower()
+                ):
+                    needs_admin = True
 
         if errors:
+            if needs_admin:
+                self._show_elevation_required()
             messagebox.showerror("Some actions failed",
                 f"Succeeded: {done}  |  Failed: {len(errors)}\n\n" +
                 "\n".join(errors))
@@ -757,13 +1006,13 @@ class StartupManagerApp(tk.Tk):
 
 
     def _clr_ph(self, _):
-        if self._se.get() == "Search…":
+        if self._se.get() == "Search...":
             self._se.delete(0, "end")
             self._se.config(fg=TEXT_PRI)
 
     def _set_ph(self, _):
         if not self._se.get():
-            self._se.insert(0, "Search…")
+            self._se.insert(0, "Search...")
             self._se.config(fg=TEXT_SEC)
 
 
